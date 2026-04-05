@@ -896,6 +896,12 @@ async function main(): Promise<void> {
     return;
   }
 
+  if (cmd === 'resolve-context') {
+    const { runResolveContext } = await import('./cli/commands/resolve-context.js');
+    await runResolveContext(getSquadStartDir(), args.slice(1));
+    return;
+  }
+
   if (cmd === 'cast') {
     const { runCast } = await import('./cli/commands/cast.js');
     await runCast(getSquadStartDir());
