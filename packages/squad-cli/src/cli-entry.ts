@@ -156,6 +156,7 @@ async function main(): Promise<void> {
     console.log(`             Flags: --sdk (SDK builder syntax)`);
     console.log(`                    --roles (use base roles)`);
     console.log(`                    --global (personal squad dir)`);
+    console.log(`                    --project-aware (per-repo memory; with --global)`);
     console.log(`                    --no-workflows (skip CI setup)`);
     console.log(`             Usage: init --mode remote <team-repo-path>`);
     console.log(`             Creates .squad/config.json pointing to an external team root`);
@@ -238,6 +239,14 @@ async function main(): Promise<void> {
     console.log(`  ${BOLD}personal${RESET}   Manage your personal squad (ambient agents)`);
     console.log(`             Usage: personal init | list | add <name>`);
     console.log(`                    --role <role> | remove <name>`);
+    console.log(`  ${BOLD}projects${RESET}   Manage per-repo project state partitions`);
+    console.log(`             Usage: projects list | info <key> | clean <key>`);
+    console.log(`  ${BOLD}context${RESET}    Show agent context (merged global + project knowledge)`);
+    console.log(`             Usage: context [show] | global | local`);
+    console.log(`  ${BOLD}promote${RESET}    Promote knowledge to global`);
+    console.log(`             Usage: promote skill <id> | learning <agent> | list`);
+    console.log(`  ${BOLD}demote${RESET}     Remove knowledge from global (keeps project copy)`);
+    console.log(`             Usage: demote skill <id>`);
     console.log(`  ${BOLD}cast${RESET}       Show current session cast (project + personal agents)`);
     console.log(`  ${BOLD}rc${RESET}         Start Remote Control bridge (phone/browser → Copilot)`);
     console.log(`             Usage: rc [--tunnel] [--port <n>] [--path <dir>]`);
@@ -309,8 +318,9 @@ async function main(): Promise<void> {
     const noWorkflows = args.includes('--no-workflows');
     const sdk = args.includes('--sdk');
     const roles = args.includes('--roles');
+    const projectAware = args.includes('--project-aware');
     // Global init: suppress workflows (no GitHub CI in ~/.config/squad/) and bootstrap personal squad
-    runInit(dest, { includeWorkflows: !noWorkflows && !hasGlobal, sdk, roles, isGlobal: hasGlobal }).catch(err => {
+    runInit(dest, { includeWorkflows: !noWorkflows && !hasGlobal, sdk, roles, isGlobal: hasGlobal, projectAware: hasGlobal && projectAware }).catch(err => {
       fatal(err.message);
     });
     return;
@@ -644,6 +654,12 @@ async function main(): Promise<void> {
     const storage = new FSStorageProvider();
     const globalExists = await storage.exists(globalSquadDir);
 
+    // Project-aware partitioning info
+    const personalDir = sdk.resolvePersonalSquadDir();
+    const projectKey = sdk.deriveProjectKey(getSquadStartDir());
+    const projectStateDir = sdk.resolveProjectStateDir(personalDir, projectKey);
+    const partitions = sdk.listProjectPartitions();
+
     console.log(`\n${BOLD}Squad Status${RESET}\n`);
 
     if (repoSquad) {
@@ -663,6 +679,22 @@ async function main(): Promise<void> {
     console.log(`  ${DIM}Repo resolution:   ${repoSquad ?? 'not found'}${RESET}`);
     console.log(`  ${DIM}Global path:       ${globalPath}${RESET}`);
     console.log(`  ${DIM}Global squad:      ${globalExists ? globalSquadDir : 'not initialized'}${RESET}`);
+
+    // Project-aware status
+    if (projectStateDir) {
+      const projectExists = await storage.exists(projectStateDir);
+      console.log(`  ${DIM}Project key:       ${projectKey}${RESET}`);
+      console.log(`  ${DIM}Project partition:  ${projectExists ? projectStateDir : 'not yet created'}${RESET}`);
+      console.log(`  ${DIM}Project-aware:     yes${RESET}`);
+    } else if (personalDir) {
+      console.log(`  ${DIM}Project key:       ${projectKey}${RESET}`);
+      console.log(`  ${DIM}Project-aware:     no (enable with: squad init --global --project-aware)${RESET}`);
+    }
+
+    if (partitions.length > 0) {
+      console.log(`  ${DIM}Total partitions:  ${partitions.length}${RESET}`);
+    }
+
     console.log();
 
     return;
@@ -746,6 +778,12 @@ async function main(): Promise<void> {
   if (cmd === 'consult') {
     const { runConsult } = await import('./cli/commands/consult.js');
     await runConsult(getSquadStartDir(), args.slice(1));
+    return;
+  }
+
+  if (cmd === 'promote' || cmd === 'demote') {
+    const { runPromote } = await import('./cli/commands/promote.js');
+    await runPromote(args.slice(1), getSquadStartDir(), cmd === 'demote');
     return;
   }
 
@@ -843,6 +881,18 @@ async function main(): Promise<void> {
     const { runPersonal } = await import('./cli/commands/personal.js');
     const subcommand = args[1] || 'list';
     await runPersonal(getSquadStartDir(), subcommand, args.slice(2));
+    return;
+  }
+
+  if (cmd === 'projects') {
+    const { runProjects } = await import('./cli/commands/projects.js');
+    await runProjects(args.slice(1));
+    return;
+  }
+
+  if (cmd === 'context') {
+    const { runContext } = await import('./cli/commands/context.js');
+    await runContext(args.slice(1), getSquadStartDir());
     return;
   }
 

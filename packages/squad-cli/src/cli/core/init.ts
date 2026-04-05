@@ -11,7 +11,7 @@ import { success, BOLD, RESET, YELLOW, GREEN, DIM } from './output.js';
 import { fatal } from './errors.js';
 import { detectProjectType } from './project-type.js';
 import { getPackageVersion, stampVersion } from './version.js';
-import { initSquad as sdkInitSquad, cleanupOrphanInitPrompt, ensurePersonalSquadDir, resolvePersonalSquadDir, type InitOptions } from '@bradygaster/squad-sdk';
+import { initSquad as sdkInitSquad, cleanupOrphanInitPrompt, ensurePersonalSquadDir, resolvePersonalSquadDir, resolveGlobalKnowledgeDir, type InitOptions } from '@bradygaster/squad-sdk';
 
 const storage = new FSStorageProvider();
 
@@ -108,6 +108,8 @@ export interface RunInitOptions {
   roles?: boolean;
   /** If true, this is a global (personal squad) init — bootstrap personal-squad/ dir */
   isGlobal?: boolean;
+  /** If true, enable per-repo memory partitioning for the personal squad */
+  projectAware?: boolean;
 }
 
 /**
@@ -309,6 +311,28 @@ export async function runInit(dest: string, options: RunInitOptions = {}): Promi
     const personalDir = ensurePersonalSquadDir();
     console.log(`${GREEN}${BOLD}✓${RESET} Personal squad initialized at ${DIM}${personalDir}${RESET}`);
     console.log(`${DIM}  Add agents with: squad personal add <name> --role <role>${RESET}`);
+
+    // Enable project-aware partitioning if requested
+    if (options.projectAware) {
+      const configPath = path.join(personalDir, 'config.json');
+      let config: Record<string, unknown> = {};
+      if (storage.existsSync(configPath)) {
+        try {
+          config = JSON.parse(storage.readSync(configPath) ?? '{}');
+        } catch { /* start fresh */ }
+      }
+      config.projectAware = true;
+      storage.writeSync(configPath, JSON.stringify(config, null, 2) + '\n');
+
+      // Create global-knowledge/ directory
+      resolveGlobalKnowledgeDir(true);
+
+      console.log(`${GREEN}${BOLD}✓${RESET} Per-repo memory partitioning enabled`);
+      console.log(`${DIM}  Agents will maintain separate history per project.${RESET}`);
+      console.log(`${DIM}  Promote knowledge with: squad promote skill <id>${RESET}`);
+      console.log(`${DIM}  View partitions with: squad projects list${RESET}`);
+    }
+
     console.log();
   } else {
     // Repo init: inform user if personal squad is available

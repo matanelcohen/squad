@@ -5,6 +5,11 @@
  * capture project-specific learnings separate from the portable agent definition.
  * 
  * Shadows live at: .squad/agents/{name}/history.md
+ * 
+ * When project-aware mode is active, history is additionally partitioned per repo:
+ *   Global:  personal-squad/agents/{name}/history.md
+ *   Project: projects/{projectKey}/agents/{name}/history.md
+ * Reads merge both layers (global first, project-specific second).
  */
 
 import type { StorageProvider } from '../storage/storage-provider.js';
@@ -200,10 +205,16 @@ ${initialContext || 'No initial context provided.'}
  * If the section doesn't exist, it will be created.
  * Content is appended with a timestamp.
  * 
+ * When `projectStateDir` is provided, writes go to the project-specific
+ * partition instead of the team root. This enables per-repo memory isolation
+ * for global/personal squads.
+ * 
  * @param teamRoot - Path to team root directory
  * @param agentName - Name of the agent
  * @param section - Section to append to
  * @param content - Content to append
+ * @param storage - Storage provider (defaults to FSStorageProvider)
+ * @param projectStateDir - Optional project state directory for per-repo partitioning
  */
 export async function appendToHistory(
   teamRoot: string,
@@ -211,24 +222,42 @@ export async function appendToHistory(
   section: HistorySection,
   content: string,
   storage: StorageProvider = new FSStorageProvider(),
+  projectStateDir?: string | null,
 ): Promise<void> {
   try {
-    const shadowPath = path.join(teamRoot, '.squad', 'agents', agentName, 'history.md');
+    // Use project-specific partition if provided, otherwise fall back to team root
+    const historyRoot = projectStateDir ?? teamRoot;
+    const shadowPath = path.join(historyRoot, '.squad', 'agents', agentName, 'history.md');
+    // For project-state dirs that don't have .squad/ prefix
+    const effectivePath = projectStateDir
+      ? path.join(projectStateDir, 'agents', agentName, 'history.md')
+      : shadowPath;
     
     // Acquire file lock before the read-modify-write cycle (#479)
-    await withFileLock(shadowPath, async () => {
+    await withFileLock(effectivePath, async () => {
       // Read existing history (inside lock to prevent races)
-      const historyContent = await storage.read(shadowPath);
+      let historyContent = await storage.read(effectivePath);
       if (historyContent === undefined) {
-        throw new ConfigurationError(
-          `History shadow not found for agent '${agentName}'. Create it first with createHistoryShadow().`,
-          {
-            agentName,
-            operation: 'appendToHistory',
-            timestamp: new Date(),
-            metadata: { shadowPath },
-          },
-        );
+        // Auto-create history file for project partition
+        if (projectStateDir) {
+          const parentDir = path.dirname(effectivePath);
+          if (!(await storage.exists(parentDir))) {
+            await storage.write(effectivePath, `# ${capitalize(agentName)} — Project History\n\n`);
+          } else {
+            await storage.write(effectivePath, `# ${capitalize(agentName)} — Project History\n\n`);
+          }
+          historyContent = await storage.read(effectivePath) ?? '';
+        } else {
+          throw new ConfigurationError(
+            `History shadow not found for agent '${agentName}'. Create it first with createHistoryShadow().`,
+            {
+              agentName,
+              operation: 'appendToHistory',
+              timestamp: new Date(),
+              metadata: { shadowPath: effectivePath },
+            },
+          );
+        }
       }
       
       // Find section or create it
@@ -253,7 +282,7 @@ export async function appendToHistory(
       }
       
       // Write via StorageProvider (serialized by in-process file lock)
-      await atomicWriteFile(storage, shadowPath, updatedContent);
+      await atomicWriteFile(storage, effectivePath, updatedContent);
     });
     
   } catch (error) {
@@ -277,15 +306,22 @@ export async function appendToHistory(
 /**
  * Read and parse an agent's history shadow.
  * 
+ * When `projectStateDir` is provided, reads both the global (team root) history
+ * and the project-specific history, merging them with global content first.
+ * 
  * @param teamRoot - Path to team root directory
  * @param agentName - Name of the agent
- * @returns Parsed history with sections
+ * @param storage - Storage provider (defaults to FSStorageProvider)
+ * @param state - Optional SquadState for state-aware reads
+ * @param projectStateDir - Optional project state directory for per-repo partitioning
+ * @returns Parsed history with sections (merged if project-aware)
  */
 export async function readHistory(
   teamRoot: string,
   agentName: string,
   storage: StorageProvider = new FSStorageProvider(),
   state?: SquadState,
+  projectStateDir?: string | null,
 ): Promise<ParsedHistory> {
   try {
     const shadowPath = path.join(teamRoot, '.squad', 'agents', agentName, 'history.md');
@@ -295,26 +331,32 @@ export async function readHistory(
     if (state) {
       try {
         const entries = await state.agents.get(agentName).history();
-        // If entries were returned, the file exists; read raw content via SP
-        // (ParsedHistory needs the full content, not just entries)
         historyContent = await storage.read(shadowPath);
       } catch {
-        // Agent not found via state — fall through to raw SP
         historyContent = await storage.read(shadowPath);
       }
     } else {
       historyContent = await storage.read(shadowPath);
     }
 
-    if (historyContent === undefined) {
-      // Shadow doesn't exist yet, return empty
-      return {
-        fullContent: '',
-      };
+    // Read project-specific history if project-aware
+    let projectContent: string | undefined;
+    if (projectStateDir) {
+      const projectHistoryPath = path.join(projectStateDir, 'agents', agentName, 'history.md');
+      projectContent = await storage.read(projectHistoryPath);
+    }
+
+    // Merge global + project content
+    const globalPart = historyContent ?? '';
+    const projectPart = projectContent ?? '';
+    const mergedContent = mergeHistoryContent(globalPart, projectPart);
+
+    if (!mergedContent) {
+      return { fullContent: '' };
     }
     
     const parsed: ParsedHistory = {
-      fullContent: historyContent,
+      fullContent: mergedContent,
     };
     
     // Extract sections
@@ -329,7 +371,7 @@ export async function readHistory(
     
     for (const [sectionName, key] of Object.entries(sections)) {
       const sectionRegex = new RegExp(`^##\\s+${sectionName}\\s*$([\\s\\S]*?)(?=^##\\s|\\Z)`, 'm');
-      const match = historyContent.match(sectionRegex);
+      const match = mergedContent.match(sectionRegex);
       
       if (match) {
         parsed[key] = match[1]!.trim();
@@ -394,6 +436,27 @@ export async function deleteHistoryShadow(
       error instanceof Error ? error : undefined
     );
   }
+}
+
+/**
+ * Merge global and project-specific history content.
+ *
+ * If both are present, returns global content followed by a separator and
+ * the project-specific content. If only one is present, returns that one.
+ * Returns empty string if both are empty/undefined.
+ *
+ * @private
+ */
+function mergeHistoryContent(globalContent: string, projectContent: string): string {
+  const hasGlobal = globalContent.trim().length > 0;
+  const hasProject = projectContent.trim().length > 0;
+
+  if (hasGlobal && hasProject) {
+    return `${globalContent.trimEnd()}\n\n---\n\n<!-- Project-specific history -->\n\n${projectContent.trimStart()}`;
+  }
+  if (hasGlobal) return globalContent;
+  if (hasProject) return projectContent;
+  return '';
 }
 
 /**

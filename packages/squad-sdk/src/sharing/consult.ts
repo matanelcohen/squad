@@ -12,6 +12,11 @@
  * - logConsultation(): Write/append consultation log entries
  * - mergeToPersonalSquad(): Merge generic learnings to personal squad
  *
+ * Note: When the personal squad has `projectAware: true`, consider using
+ * project partitions (via `ensureProjectStateDir()`) instead of consult mode
+ * for persistent per-repo memory. Consult mode creates ephemeral copies
+ * while project partitions provide persistent per-repo state.
+ *
  * @module sharing/consult
  */
 

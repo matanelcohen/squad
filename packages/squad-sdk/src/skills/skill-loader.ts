@@ -119,6 +119,29 @@ export function loadSkillsFromDirectory(dir: string): SkillDefinition[] {
 }
 
 /**
+ * Load skills from multiple directories and merge them.
+ *
+ * Directories are processed in order. Later directories override earlier ones
+ * when skills share the same `id` (directory name). This enables layered
+ * skill loading: global skills first, then project-specific overrides.
+ *
+ * @param dirs - Array of directories to load skills from, in priority order (first = lowest).
+ * @returns Merged array of skill definitions.
+ */
+export function loadSkillsFromDirectories(dirs: string[]): SkillDefinition[] {
+  const skillMap = new Map<string, SkillDefinition>();
+
+  for (const dir of dirs) {
+    const skills = loadSkillsFromDirectory(dir);
+    for (const skill of skills) {
+      skillMap.set(skill.id, skill);
+    }
+  }
+
+  return Array.from(skillMap.values());
+}
+
+/**
  * Parse a single SKILL.md raw string into a SkillDefinition.
  * Returns undefined if required fields are missing.
  */

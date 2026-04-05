@@ -39,6 +39,8 @@ export interface SquadDirConfig {
   stateLocation?: string;
   /** State storage backend: worktree | external | git-notes | orphan */
   stateBackend?: string;
+  /** True when per-repo memory partitioning is enabled for the personal squad */
+  projectAware?: boolean;
 }
 
 /**
@@ -56,6 +58,10 @@ export interface ResolvedSquadPaths {
   teamDir: string;
   /** User's personal squad dir, null if not found or disabled */
   personalDir: string | null;
+  /** Per-repo state partition dir, null if not in project-aware mode */
+  projectStateDir: string | null;
+  /** Derived project key for the current working directory */
+  projectKey: string | null;
   config: SquadDirConfig | null;
   name: '.squad' | '.ai-team';
   isLegacy: boolean;
@@ -229,6 +235,7 @@ export function loadDirConfig(squadDir: string): SquadDirConfig | null {
         extractionDisabled: parsed.extractionDisabled === true ? true : undefined,
         stateLocation: typeof parsed.stateLocation === 'string' ? parsed.stateLocation : undefined,
         stateBackend: typeof parsed.stateBackend === 'string' ? parsed.stateBackend : undefined,
+        projectAware: parsed.projectAware === true ? true : undefined,
       };
     }
     return null;
@@ -256,7 +263,8 @@ export function isConsultMode(config: SquadDirConfig | null): boolean {
  * @returns Resolved paths, or `null` if no squad directory is found.
  */
 export function resolveSquadPaths(startDir?: string): ResolvedSquadPaths | null {
-  const resolved = findSquadDir(startDir ?? process.cwd());
+  const cwd = startDir ?? process.cwd();
+  const resolved = findSquadDir(cwd);
   if (!resolved) {
     return null;
   }
@@ -264,6 +272,13 @@ export function resolveSquadPaths(startDir?: string): ResolvedSquadPaths | null 
   const { dir: projectDir, name } = resolved;
   const isLegacy = name === '.ai-team';
   const config = loadDirConfig(projectDir);
+  const personalDir = resolvePersonalSquadDir();
+
+  // Derive project key from the current working directory
+  const projectKey = deriveProjectKey(cwd);
+
+  // Determine project-aware partitioning
+  const projectStateDir = resolveProjectStateDir(personalDir, projectKey);
 
   if (config && config.teamRoot) {
     // Remote mode: teamDir resolved relative to the project root (parent of .squad/)
@@ -273,7 +288,9 @@ export function resolveSquadPaths(startDir?: string): ResolvedSquadPaths | null 
       mode: 'remote',
       projectDir,
       teamDir,
-      personalDir: resolvePersonalSquadDir(),
+      personalDir,
+      projectStateDir,
+      projectKey,
       config,
       name,
       isLegacy,
@@ -285,7 +302,9 @@ export function resolveSquadPaths(startDir?: string): ResolvedSquadPaths | null 
     mode: 'local',
     projectDir,
     teamDir: projectDir,
-    personalDir: resolvePersonalSquadDir(),
+    personalDir,
+    projectStateDir,
+    projectKey,
     config,
     name,
     isLegacy,
@@ -373,6 +392,206 @@ export function ensurePersonalSquadDir(): string {
   }
 
   return personalDir;
+}
+
+// ============================================================================
+// Per-repo memory partitioning
+// ============================================================================
+
+/**
+ * Subdirectories created inside each project state partition.
+ * Mirrors the mutable parts of `.squad/` — identity (charters) stays global.
+ */
+const PROJECT_STATE_SUBDIRS = ['agents', 'skills', 'decisions', 'log', 'sessions'];
+
+/**
+ * Resolve the per-repo project state directory for a personal squad.
+ *
+ * Returns the path to `{globalDir}/projects/{projectKey}/` if:
+ * 1. A personal squad exists
+ * 2. The personal squad has `projectAware: true` in its config
+ * 3. A valid project key is provided
+ *
+ * Returns `null` otherwise (not in project-aware mode or no personal squad).
+ *
+ * Does NOT create the directory — use `ensureProjectStateDir()` for that.
+ *
+ * @param personalDir - Absolute path to personal squad, or null if none.
+ * @param projectKey  - Derived project key for the current repo.
+ * @returns Absolute path to the project state partition, or null.
+ */
+export function resolveProjectStateDir(
+  personalDir: string | null,
+  projectKey: string | null,
+): string | null {
+  if (!personalDir || !projectKey) return null;
+
+  // Check if personal squad has projectAware enabled
+  const configPath = path.join(personalDir, 'config.json');
+  if (!storage.existsSync(configPath)) return null;
+
+  try {
+    const raw = storage.readSync(configPath) ?? '';
+    const config = JSON.parse(raw);
+    if (!config || config.projectAware !== true) return null;
+  } catch {
+    return null;
+  }
+
+  const globalDir = resolveGlobalSquadPath();
+  return path.join(globalDir, 'projects', projectKey);
+}
+
+/**
+ * Ensure the per-repo project state directory exists with the expected structure.
+ *
+ * Creates `{globalDir}/projects/{projectKey}/` with subdirectories for agents,
+ * skills, decisions, logs, and sessions. Also creates an `agents/` subdirectory
+ * for each agent found in the personal squad.
+ *
+ * Idempotent — safe to call multiple times.
+ *
+ * @param projectKey  - Project key (from deriveProjectKey or user-supplied).
+ * @param personalDir - Absolute path to personal squad directory (optional; used to mirror agent dirs).
+ * @returns Absolute path to the project state directory.
+ * @throws If projectKey is empty or contains path traversal sequences.
+ */
+export function ensureProjectStateDir(
+  projectKey: string,
+  personalDir?: string | null,
+): string {
+  if (!projectKey || projectKey.includes('..')) {
+    throw new Error('Invalid project key');
+  }
+
+  const globalDir = resolveGlobalSquadPath();
+  const projectDir = path.join(globalDir, 'projects', projectKey);
+
+  // Create standard subdirectories
+  for (const subdir of PROJECT_STATE_SUBDIRS) {
+    const dir = path.join(projectDir, subdir);
+    if (!storage.existsSync(dir)) {
+      storage.mkdirSync(dir, { recursive: true });
+    }
+  }
+
+  // Mirror agent directories from personal squad so each agent has a history partition
+  if (personalDir) {
+    const personalAgentsDir = path.join(personalDir, 'agents');
+    if (storage.existsSync(personalAgentsDir)) {
+      try {
+        const agents = storage.listSync(personalAgentsDir);
+        for (const agentName of agents) {
+          const agentSrc = path.join(personalAgentsDir, agentName);
+          if (storage.isDirectorySync(agentSrc)) {
+            const agentDest = path.join(projectDir, 'agents', agentName);
+            if (!storage.existsSync(agentDest)) {
+              storage.mkdirSync(agentDest, { recursive: true });
+            }
+          }
+        }
+      } catch {
+        // Non-fatal — agent dirs will be created on first write
+      }
+    }
+  }
+
+  return projectDir;
+}
+
+/**
+ * List all project state partitions.
+ *
+ * Scans `{globalDir}/projects/` and returns metadata for each partition.
+ *
+ * @returns Array of project partition info objects.
+ */
+export function listProjectPartitions(): Array<{
+  projectKey: string;
+  path: string;
+  hasAgents: boolean;
+  hasSkills: boolean;
+}> {
+  const globalDir = resolveGlobalSquadPath();
+  const projectsDir = path.join(globalDir, 'projects');
+
+  if (!storage.existsSync(projectsDir)) return [];
+
+  const results: Array<{
+    projectKey: string;
+    path: string;
+    hasAgents: boolean;
+    hasSkills: boolean;
+  }> = [];
+
+  try {
+    const entries = storage.listSync(projectsDir);
+    for (const entry of entries) {
+      const entryPath = path.join(projectsDir, entry);
+      if (!storage.isDirectorySync(entryPath)) continue;
+
+      results.push({
+        projectKey: entry,
+        path: entryPath,
+        hasAgents: storage.existsSync(path.join(entryPath, 'agents')),
+        hasSkills: storage.existsSync(path.join(entryPath, 'skills')),
+      });
+    }
+  } catch {
+    // Non-fatal
+  }
+
+  return results;
+}
+
+/**
+ * Remove a project state partition.
+ *
+ * @param projectKey - Project key to remove.
+ * @returns True if the partition existed and was removed.
+ */
+export function removeProjectPartition(projectKey: string): boolean {
+  if (!projectKey || projectKey.includes('..')) {
+    throw new Error('Invalid project key');
+  }
+
+  const globalDir = resolveGlobalSquadPath();
+  const projectDir = path.join(globalDir, 'projects', projectKey);
+
+  if (!storage.existsSync(projectDir)) return false;
+
+  storage.deleteDirSync?.(projectDir);
+  return true;
+}
+
+// ============================================================================
+// Global knowledge directory
+// ============================================================================
+
+/**
+ * Resolve the global knowledge directory path.
+ *
+ * Global knowledge contains skills and learnings promoted from any project
+ * partition. Available to agents in all projects.
+ *
+ * @param create - Whether to create the directory if missing (default: false).
+ * @returns Absolute path to `{globalDir}/global-knowledge/`.
+ */
+export function resolveGlobalKnowledgeDir(create: boolean = false): string {
+  const globalDir = resolveGlobalSquadPath();
+  const knowledgeDir = path.join(globalDir, 'global-knowledge');
+
+  if (create && !storage.existsSync(knowledgeDir)) {
+    storage.mkdirSync(knowledgeDir, { recursive: true });
+    for (const sub of ['skills', 'learnings']) {
+      const dir = path.join(knowledgeDir, sub);
+      if (!storage.existsSync(dir)) {
+        storage.mkdirSync(dir, { recursive: true });
+      }
+    }
+  }
+
+  return knowledgeDir;
 }
 
 /**
