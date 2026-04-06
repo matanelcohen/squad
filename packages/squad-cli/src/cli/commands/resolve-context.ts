@@ -24,6 +24,7 @@ import {
   resolveProjectStateDir,
   resolveGlobalKnowledgeDir,
   ensureProjectStateDir,
+  resolveNamedSquadDir,
   FSStorageProvider,
 } from '@bradygaster/squad-sdk';
 
@@ -32,6 +33,7 @@ const storage = new FSStorageProvider();
 export interface ResolvedContext {
   projectAware: boolean;
   projectKey: string;
+  squadName: string;
   personalDir: string | null;
   projectStateDir: string | null;
   globalKnowledgeDir: string;
@@ -42,12 +44,23 @@ export interface ResolvedContext {
  * Run the resolve-context command.
  *
  * @param cwd  - Current working directory for project key derivation.
- * @param args - Command-line arguments (supports --ensure to create dirs).
+ * @param args - Command-line arguments (supports --ensure, --squad <name>).
  */
 export async function runResolveContext(cwd: string, args: string[]): Promise<void> {
   const shouldEnsure = args.includes('--ensure');
 
-  const personalDir = resolvePersonalSquadDir();
+  // Resolve squad name: --squad <name> or default to personal squad
+  const squadIdx = args.indexOf('--squad');
+  const squadName = (squadIdx !== -1 && args[squadIdx + 1]) ? args[squadIdx + 1]! : 'squad';
+
+  // Resolve the squad directory (named or personal)
+  let personalDir: string | null;
+  if (squadName === 'squad' || squadName === 'personal-squad') {
+    personalDir = resolvePersonalSquadDir();
+  } else {
+    personalDir = resolveNamedSquadDir(squadName);
+  }
+
   const projectKey = deriveProjectKey(cwd);
   let projectStateDir = resolveProjectStateDir(personalDir, projectKey);
   const globalKnowledgeDir = resolveGlobalKnowledgeDir(false);
@@ -91,6 +104,7 @@ export async function runResolveContext(cwd: string, args: string[]): Promise<vo
   const result: ResolvedContext = {
     projectAware: projectStateDir !== null,
     projectKey,
+    squadName,
     personalDir,
     projectStateDir,
     globalKnowledgeDir,

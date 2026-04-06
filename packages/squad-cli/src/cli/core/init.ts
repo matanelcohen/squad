@@ -110,6 +110,8 @@ export interface RunInitOptions {
   isGlobal?: boolean;
   /** If true, enable per-repo memory partitioning for the personal squad */
   projectAware?: boolean;
+  /** Custom squad name for named squads (e.g., "gaia-squad") */
+  squadName?: string;
 }
 
 /**
@@ -307,14 +309,25 @@ export async function runInit(dest: string, options: RunInitOptions = {}): Promi
 
   // ── Personal squad bridge ───────────────────────────────────────────
   if (options.isGlobal) {
-    // Global init: ensure personal-squad/ directory exists alongside .squad/
-    const personalDir = ensurePersonalSquadDir();
-    console.log(`${GREEN}${BOLD}✓${RESET} Personal squad initialized at ${DIM}${personalDir}${RESET}`);
-    console.log(`${DIM}  Add agents with: squad personal add <name> --role <role>${RESET}`);
+    const isNamedSquad = options.squadName && options.squadName !== 'squad';
+
+    if (isNamedSquad) {
+      // Named squad: dir was already created by ensureNamedSquadDir() in cli-entry
+      console.log(`${GREEN}${BOLD}✓${RESET} Squad "${options.squadName}" initialized at ${DIM}${dest}${RESET}`);
+      console.log(`${DIM}  Add agents with: squad personal add <name> --role <role>${RESET}`);
+      console.log(`${DIM}  Activate in a repo: squad activate ${options.squadName}${RESET}`);
+      console.log(`${DIM}  Then use: copilot --agent ${options.squadName} --yolo${RESET}`);
+    } else {
+      // Default personal squad
+      const personalDir = ensurePersonalSquadDir();
+      console.log(`${GREEN}${BOLD}✓${RESET} Personal squad initialized at ${DIM}${personalDir}${RESET}`);
+      console.log(`${DIM}  Add agents with: squad personal add <name> --role <role>${RESET}`);
+    }
 
     // Enable project-aware partitioning if requested
     if (options.projectAware) {
-      const configPath = path.join(personalDir, 'config.json');
+      const configDir = isNamedSquad ? dest : ensurePersonalSquadDir();
+      const configPath = path.join(configDir, 'config.json');
       let config: Record<string, unknown> = {};
       if (storage.existsSync(configPath)) {
         try {
@@ -322,6 +335,7 @@ export async function runInit(dest: string, options: RunInitOptions = {}): Promi
         } catch { /* start fresh */ }
       }
       config.projectAware = true;
+      if (isNamedSquad) config.name = options.squadName;
       storage.writeSync(configPath, JSON.stringify(config, null, 2) + '\n');
 
       // Create global-knowledge/ directory
@@ -331,6 +345,10 @@ export async function runInit(dest: string, options: RunInitOptions = {}): Promi
       console.log(`${DIM}  Agents will maintain separate history per project.${RESET}`);
       console.log(`${DIM}  Promote knowledge with: squad promote skill <id>${RESET}`);
       console.log(`${DIM}  View partitions with: squad projects list${RESET}`);
+    }
+
+    if (isNamedSquad) {
+      console.log(`${DIM}  List all squads: squad activate --list${RESET}`);
     }
 
     console.log();

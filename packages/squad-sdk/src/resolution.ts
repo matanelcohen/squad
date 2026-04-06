@@ -395,8 +395,179 @@ export function ensurePersonalSquadDir(): string {
 }
 
 // ============================================================================
-// Per-repo memory partitioning
+// Named squads (multi-squad support)
 // ============================================================================
+
+/**
+ * Resolve a named squad directory.
+ *
+ * Named squads live at `{globalDir}/squads/{name}/`. The default personal squad
+ * (`personal-squad/`) is also accessible as the named squad `"squad"` for
+ * backward compatibility.
+ *
+ * @param name - Squad name (e.g., "gaia-squad", "platform-squad").
+ * @returns Absolute path to the named squad directory, or null if it doesn't exist.
+ */
+export function resolveNamedSquadDir(name: string): string | null {
+  if (!name) return null;
+
+  // "squad" or "personal-squad" maps to the legacy personal-squad/ dir
+  if (name === 'squad' || name === 'personal-squad') {
+    return resolvePersonalSquadDir();
+  }
+
+  const globalDir = resolveGlobalSquadPath();
+  const squadDir = path.join(globalDir, 'squads', name);
+
+  if (!storage.existsSync(squadDir)) return null;
+  return squadDir;
+}
+
+/**
+ * Ensure a named squad directory exists with the expected structure.
+ *
+ * Creates `{globalDir}/squads/{name}/` with `agents/` and `config.json`.
+ * Idempotent — safe to call multiple times.
+ *
+ * @param name - Squad name (e.g., "gaia-squad").
+ * @param options - Optional config overrides.
+ * @returns Absolute path to the named squad directory.
+ * @throws If name is empty or contains path traversal.
+ */
+export function ensureNamedSquadDir(
+  name: string,
+  options?: { projectAware?: boolean },
+): string {
+  if (!name || name.includes('..') || name.includes('/') || name.includes('\\')) {
+    throw new Error(`Invalid squad name: "${name}"`);
+  }
+
+  // "squad" maps to personal-squad for backward compat
+  if (name === 'squad') {
+    const dir = ensurePersonalSquadDir();
+    if (options?.projectAware) {
+      const configPath = path.join(dir, 'config.json');
+      const config = JSON.parse(storage.readSync(configPath) ?? '{}');
+      config.projectAware = true;
+      storage.writeSync(configPath, JSON.stringify(config, null, 2) + '\n');
+    }
+    return dir;
+  }
+
+  const globalDir = resolveGlobalSquadPath();
+  const squadDir = path.join(globalDir, 'squads', name);
+  const agentsDir = path.join(squadDir, 'agents');
+
+  if (!storage.existsSync(agentsDir)) {
+    storage.mkdirSync(agentsDir, { recursive: true });
+  }
+
+  const configPath = path.join(squadDir, 'config.json');
+  if (!storage.existsSync(configPath)) {
+    const config: Record<string, unknown> = {
+      name,
+      defaultModel: 'auto',
+      ghostProtocol: true,
+    };
+    if (options?.projectAware) {
+      config.projectAware = true;
+    }
+    storage.writeSync(configPath, JSON.stringify(config, null, 2) + '\n');
+  } else if (options?.projectAware) {
+    // Update existing config
+    try {
+      const config = JSON.parse(storage.readSync(configPath) ?? '{}');
+      config.projectAware = true;
+      config.name = name;
+      storage.writeSync(configPath, JSON.stringify(config, null, 2) + '\n');
+    } catch { /* non-fatal */ }
+  }
+
+  return squadDir;
+}
+
+/**
+ * List all named squads.
+ *
+ * Returns squads from `{globalDir}/squads/` plus the default `personal-squad/`
+ * if it exists (listed as "squad").
+ *
+ * @returns Array of squad info objects.
+ */
+export function listNamedSquads(): Array<{
+  name: string;
+  path: string;
+  projectAware: boolean;
+  agentCount: number;
+}> {
+  const globalDir = resolveGlobalSquadPath();
+  const results: Array<{
+    name: string;
+    path: string;
+    projectAware: boolean;
+    agentCount: number;
+  }> = [];
+
+  // Include default personal-squad as "squad"
+  const personalDir = resolvePersonalSquadDir();
+  if (personalDir) {
+    const config = readSquadConfig(personalDir);
+    const agentCount = countAgents(personalDir);
+    results.push({
+      name: 'squad',
+      path: personalDir,
+      projectAware: config?.projectAware === true,
+      agentCount,
+    });
+  }
+
+  // Scan squads/ directory
+  const squadsDir = path.join(globalDir, 'squads');
+  if (storage.existsSync(squadsDir)) {
+    try {
+      const entries = storage.listSync(squadsDir);
+      for (const entry of entries) {
+        const entryPath = path.join(squadsDir, entry);
+        if (!storage.isDirectorySync(entryPath)) continue;
+
+        const config = readSquadConfig(entryPath);
+        const agentCount = countAgents(entryPath);
+        results.push({
+          name: (typeof config?.name === 'string' ? config.name : null) ?? entry,
+          path: entryPath,
+          projectAware: config?.projectAware === true,
+          agentCount,
+        });
+      }
+    } catch { /* non-fatal */ }
+  }
+
+  return results;
+}
+
+/** Read config.json from a squad dir. @private */
+function readSquadConfig(squadDir: string): Record<string, unknown> | null {
+  const configPath = path.join(squadDir, 'config.json');
+  if (!storage.existsSync(configPath)) return null;
+  try {
+    return JSON.parse(storage.readSync(configPath) ?? '{}');
+  } catch {
+    return null;
+  }
+}
+
+/** Count agent directories in a squad dir. @private */
+function countAgents(squadDir: string): number {
+  const agentsDir = path.join(squadDir, 'agents');
+  if (!storage.existsSync(agentsDir)) return 0;
+  try {
+    return storage.listSync(agentsDir).filter(
+      e => storage.isDirectorySync(path.join(agentsDir, e))
+    ).length;
+  } catch {
+    return 0;
+  }
+}
 
 /**
  * Subdirectories created inside each project state partition.

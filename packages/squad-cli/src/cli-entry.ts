@@ -314,13 +314,30 @@ async function main(): Promise<void> {
     }
 
     const sdkMod = hasGlobal ? await lazySquadSdk() : null;
-    const dest = hasGlobal ? sdkMod!.resolveGlobalSquadPath() : process.cwd();
     const noWorkflows = args.includes('--no-workflows');
     const sdk = args.includes('--sdk');
     const roles = args.includes('--roles');
     const projectAware = args.includes('--project-aware');
+    const nameIdx = args.indexOf('--name');
+    const squadName = (nameIdx !== -1 && args[nameIdx + 1]) ? args[nameIdx + 1]! : undefined;
+
+    // Named squad: init at squads/{name}/ instead of the global root
+    let dest: string;
+    if (hasGlobal && squadName && squadName !== 'squad') {
+      dest = sdkMod!.ensureNamedSquadDir(squadName, { projectAware });
+    } else {
+      dest = hasGlobal ? sdkMod!.resolveGlobalSquadPath() : process.cwd();
+    }
+
     // Global init: suppress workflows (no GitHub CI in ~/.config/squad/) and bootstrap personal squad
-    runInit(dest, { includeWorkflows: !noWorkflows && !hasGlobal, sdk, roles, isGlobal: hasGlobal, projectAware: hasGlobal && projectAware }).catch(err => {
+    runInit(dest, {
+      includeWorkflows: !noWorkflows && !hasGlobal,
+      sdk,
+      roles,
+      isGlobal: hasGlobal,
+      projectAware: hasGlobal && projectAware,
+      squadName: hasGlobal ? squadName : undefined,
+    }).catch(err => {
       fatal(err.message);
     });
     return;
@@ -899,6 +916,12 @@ async function main(): Promise<void> {
   if (cmd === 'resolve-context') {
     const { runResolveContext } = await import('./cli/commands/resolve-context.js');
     await runResolveContext(getSquadStartDir(), args.slice(1));
+    return;
+  }
+
+  if (cmd === 'activate') {
+    const { runActivate } = await import('./cli/commands/activate.js');
+    await runActivate(getSquadStartDir(), args.slice(1));
     return;
   }
 
